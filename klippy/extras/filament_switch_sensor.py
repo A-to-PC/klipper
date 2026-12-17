@@ -62,11 +62,17 @@ class RunoutHelper:
         except Exception:
             logging.exception("Script running error")
         self.min_event_systime = self.reactor.monotonic() + self.event_delay
-    def note_filament_present(self, eventtime, is_filament_present,
-                              extruder_pos=None, runout_pos=None):
-        if extruder_pos is not None and runout_pos is not None:
-            self.last_extruder_pos = extruder_pos
-            self.last_runout_pos = runout_pos
+    # The fork reports where a motion sensor last saw the filament and where
+    # it will call a runout (filament_position / runout_position). Those are
+    # recorded through their own method, so note_filament_present keeps
+    # upstream's (eventtime, is_filament_present) shape. Other extras depend
+    # on that shape: AFC wraps note_filament_present and picks its call
+    # convention from the parameter list -- given two more parameters it
+    # picks Kalico's and fails on the first sensor edge.
+    def note_runout_position(self, extruder_pos, runout_pos):
+        self.last_extruder_pos = extruder_pos
+        self.last_runout_pos = runout_pos
+    def note_filament_present(self, eventtime, is_filament_present):
         if is_filament_present == self.filament_present:
             return
         self.filament_present = is_filament_present
@@ -93,8 +99,9 @@ class RunoutHelper:
             # runout detected
             self.min_event_systime = self.reactor.NEVER
             pos_info = ""
-            if extruder_pos is not None and runout_pos is not None:
-                pos_info = ", Extruder Position: %.2f mm, Runout Position: %.2f mm" % (extruder_pos, runout_pos)
+            if (self.last_extruder_pos is not None
+                    and self.last_runout_pos is not None):
+                pos_info = ", Extruder Position: %.2f mm, Runout Position: %.2f mm" % (self.last_extruder_pos, self.last_runout_pos)
             logging.info(
                 "Filament Sensor %s: runout event detected, Time %.2f%s" %
                 (self.name, now, pos_info))

@@ -70,8 +70,9 @@ class EncoderSensor:
         extruder_pos = self._get_extruder_pos(eventtime)
         # Check for filament runout
         is_present = extruder_pos < self.filament_runout_pos
-        self.runout_helper.note_filament_present(eventtime,
-                is_present, extruder_pos, self.filament_runout_pos)
+        self.runout_helper.note_runout_position(extruder_pos,
+                self.filament_runout_pos)
+        self.runout_helper.note_filament_present(eventtime, is_present)
         return eventtime + CHECK_RUNOUT_TIMEOUT
     def encoder_event(self, eventtime, state):
         if self.extruder is not None:
