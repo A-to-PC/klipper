@@ -11,10 +11,21 @@ import json
 
 LARGE_EXTRUDER_ADJUSTMENT = 5.0
 
+# A skipped move queues nothing, so the toolhead's lookahead never fills and
+# never blocks the file reader. Without that backpressure virtual_sdcard reads
+# ~330 lines between reactor yields, and on this two-core SoC the eboard's
+# soft-PWM refresh (~0.1-0.2 s deadline) is missed: "Timer too close", about
+# 37 s after cancelling an object. While discarding, hand the reactor a turn
+# at least this often (docs/notes/52-exclude-object-stall.md).
+SKIP_YIELD_INTERVAL = 0.020
+SKIP_YIELD_PAUSE = 0.001
+
 
 class ExcludeObject:
     def __init__(self, config):
         self.printer = config.get_printer()
+        self.reactor = self.printer.get_reactor()
+        self._next_yield = 0.
         self.gcode = self.printer.lookup_object('gcode')
         self.gcode_move = self.printer.load_object(config, 'gcode_move')
         self.printer.register_event_handler('klippy:connect',
@@ -22,6 +33,7 @@ class ExcludeObject:
         self.printer.register_event_handler("virtual_sdcard:reset_file",
                                             self._reset_file)
         self.next_transform = None
+        self.pause_resume = self.print_stats = self.toolchanger = None
 
         self._reset_state()
         self.gcode.register_command(
@@ -63,6 +75,26 @@ class ExcludeObject:
 
     def _handle_connect(self):
         self.toolhead = self.printer.lookup_object('toolhead')
+        self.pause_resume = self.printer.lookup_object('pause_resume', None)
+        self.print_stats = self.printer.lookup_object('print_stats', None)
+        self.toolchanger = self.printer.lookup_object('ff_toolchange', None)
+
+    def _filter_active(self):
+        # Only the file's own moves may be skipped. A tool change, a pause
+        # park, RESUME's return, a cancel and anything typed after the print
+        # are machine moves: swallowing them once left a tool undocked, the
+        # head 117 mm from where Klipper believed it, and the cancel unable
+        # to move. The slicer can put a T<n> inside a skipped object's block.
+        tc = self.toolchanger
+        if tc is not None and getattr(tc, 'changing', False):
+            return False
+        pr = self.pause_resume
+        if pr is not None and pr.is_paused:
+            return False
+        ps = self.print_stats
+        if ps is not None and ps.state != 'printing':
+            return False
+        return True
 
     def _unregister_transform(self):
         if self.next_transform:
@@ -251,10 +283,20 @@ class ExcludeObject:
         state['last_excluded_object'] = self.current_object
         self.last_position = list(newpos)
         self.last_excluded_xyz = list(newpos[:3])
+        self._yield_while_skipping()
+
+    def _yield_while_skipping(self):
+        # The same move toolhead._check_pause makes from inside gcode
+        # processing: let due MCU timers and serial traffic run.
+        now = self.reactor.monotonic()
+        if now >= self._next_yield:
+            self._next_yield = now + SKIP_YIELD_INTERVAL
+            self.reactor.pause(now + SKIP_YIELD_PAUSE)
 
     def _test_in_excluded_region(self):
         return (self.current_object in self.excluded_objects
-                and self.initial_extrusion_moves == 0)
+                and self.initial_extrusion_moves == 0
+                and self._filter_active())
 
     def get_status(self, eventtime=None):
         return {
