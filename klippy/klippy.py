@@ -189,15 +189,58 @@ class Printer:
         # Check restart flags
         run_result = self.run_result
         try:
+            # STRATA: FlashForge ran wakeup_level here after EVERY exit. It
+            # waits with no time limit for the level board's boot stage to
+            # say "Ready", which only happens when this exit reset the board.
+            # Any other exit (config error, crash, plain RESTART) hung here,
+            # and a Klipper killed while hanging left wakeup_level holding
+            # ttyS7 and reading the next Klipper's replies: "levelboard:
+            # Unable to connect" until a power cycle. So it now runs only
+            # after a reset, with a time limit, and dies with Klipper.
+            level_was_open = self._level_board_open()
             if run_result == 'firmware_restart':
                 self.send_event("klippy:firmware_restart")
+            # mcu.py closes a board's port straight after sending its reset
+            # (_restart_via_command) and leaves it open when it cannot send.
+            level_was_reset = level_was_open and not self._level_board_open()
             self.send_event("klippy:disconnect")
-            #os.system("cmd_mcu write_firmware /usr/prog/libmcu-bare.bin")
-            os.system("cd /usr/prog/bin && ./wakeup_level")
-            #os.system("cmd_mcu bootup")
+            if level_was_reset:
+                self._wake_level_board()
+            else:
+                logging.info("Level board was not reset; wakeup_level not run")
         except:
             logging.exception("Unhandled exception during post run")
         return run_result
+    WAKEUP_LEVEL = "/usr/prog/bin/wakeup_level"
+    WAKEUP_LEVEL_TIMEOUT = 10.
+    def _level_board_open(self):
+        lb = self.lookup_object('mcu levelboard', None)
+        if lb is None or getattr(lb, '_restart_method', None) != 'command':
+            return False
+        return getattr(lb._serial, 'serialqueue', None) is not None
+    def _wake_level_board(self):
+        import ctypes, signal, subprocess
+        libc = ctypes.CDLL(None, use_errno=True)
+        parent = os.getpid()
+        def tie_to_klipper():
+            # PR_SET_PDEATHSIG: the kernel kills it the moment Klipper dies,
+            # so it can never be left behind on the port.
+            libc.prctl(1, signal.SIGKILL, 0, 0, 0)
+            if os.getppid() != parent:
+                os._exit(1)
+        start = time.time()
+        try:
+            res = subprocess.run([self.WAKEUP_LEVEL],
+                                 cwd=os.path.dirname(self.WAKEUP_LEVEL),
+                                 preexec_fn=tie_to_klipper,
+                                 timeout=self.WAKEUP_LEVEL_TIMEOUT)
+            logging.info("wakeup_level exited %d after %.1fs",
+                         res.returncode, time.time() - start)
+        except subprocess.TimeoutExpired:
+            logging.error("wakeup_level got no 'Ready' in %.0fs; killed it",
+                          self.WAKEUP_LEVEL_TIMEOUT)
+        except OSError as e:
+            logging.error("wakeup_level could not run: %s", e)
     def set_rollover_info(self, name, info, log=True):
         if log:
             logging.info(info)
