@@ -1033,6 +1033,10 @@ class StepperResonanceTester:
         if use_parabolic:
             phase_opt = StepperResonanceTester._parabolic_fit_3points(
                 phases, residuals)
+        # The fallback works on the raw sweep phases, which can run below 0
+        # (e.g. -10..+10 deg); keep the result inside one turn like the LSQ
+        # path, so it is never sent or saved negative.
+        phase_opt = phase_opt % (2.0 * np.pi)
         return phase_opt, C0, a, b
 
     @staticmethod

@@ -3,7 +3,7 @@
 # Copyright (C) 2024  Dongzhi Yu <dongzhi.yu@gigadevice.com>
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
-import logging
+import logging, math
 import stepper
 
 ######################################################################
@@ -13,6 +13,17 @@ import stepper
 MAX_CURRENT = 4.0
 steps = {1: 0, 2: 1, 4: 2, 8: 3, 16: 4, 32: 5, 64: 6, 128: 7, 256: 8}
 stepper_id = {'stepper_x':0, 'stepper_y':1, 'stepper_z':2, 'extruder':3}
+
+def phase_mrad(phase):
+    # The mainboard takes the phase as an unsigned milliradian count, and its
+    # sine routine brings an angle into range by subtracting 2*pi in a loop.
+    # A negative phase arrives as ~4.29 million radians: 2.7 million
+    # instructions per call inside the 20 kHz control update, and the board
+    # stops answering (18/12/2026, refine calibration sent -0.175). Send the
+    # same angle inside one turn; values already in 0..2pi are unchanged.
+    if not 0. <= phase < 2. * math.pi:
+        phase = phase % (2. * math.pi)
+    return int(phase * 1000)
 
 class MCLIB:
     def __init__(self, config):
@@ -38,14 +49,14 @@ class MCLIB:
         self.interpolate = config.getboolean('interpolate', True)
         self.stall_threshold = int(config.getfloat('stall_threshold', self.bus_voltage, above=0.)* 1000)
         self.td1_amp = int(config.getfloat('td1_amp', 0., minval=0., maxval=run_current)* 1000)
-        self.td1_phase1 = int(config.getfloat('td1_phase1', 0.)* 1000)
-        self.td1_phase2 = int(config.getfloat('td1_phase2', 0.)* 1000)
+        self.td1_phase1 = phase_mrad(config.getfloat('td1_phase1', 0.))
+        self.td1_phase2 = phase_mrad(config.getfloat('td1_phase2', 0.))
         self.td2_amp = int(config.getfloat('td2_amp', 0., minval=0., maxval=run_current)* 1000)
-        self.td2_phase1 = int(config.getfloat('td2_phase1', 0.)* 1000)
-        self.td2_phase2 = int(config.getfloat('td2_phase2', 0.)* 1000)
+        self.td2_phase1 = phase_mrad(config.getfloat('td2_phase1', 0.))
+        self.td2_phase2 = phase_mrad(config.getfloat('td2_phase2', 0.))
         self.td4_amp = int(config.getfloat('td4_amp', 0., minval=0., maxval=run_current)* 1000)
-        self.td4_phase1 = int(config.getfloat('td4_phase1', 0.)* 1000)
-        self.td4_phase2 = int(config.getfloat('td4_phase2', 0.)* 1000)  
+        self.td4_phase1 = phase_mrad(config.getfloat('td4_phase1', 0.))
+        self.td4_phase2 = phase_mrad(config.getfloat('td4_phase2', 0.))  
 
         self.printer.register_event_handler("klippy:mcu_identify",
                                             self._handle_mcu_identify)
@@ -120,8 +131,8 @@ class MCLIB:
         if tdx not in [1, 2, 4]:
             raise gcmd.error("Invalid tdx, only 1, 2 or 4 supported!")
         amp = int(gcmd.get_float('AMP', None, minval=0., maxval=MAX_CURRENT)* 1000)
-        phase1 = int(gcmd.get_float('PHASE1', None)* 1000)
-        phase2 = int(gcmd.get_float('PHASE2', None)* 1000)
+        phase1 = phase_mrad(gcmd.get_float('PHASE1', None))
+        phase2 = phase_mrad(gcmd.get_float('PHASE2', None))
 
         if self.set_resonance_damp_cmd is None:
             # Send setup message via mcu initialization
