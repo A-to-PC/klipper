@@ -1536,6 +1536,8 @@ class StepperResonanceTester:
                            % (self.stepper, tdx, final_amp,
                               final_phase1, final_phase2))
                 self.gcode.run_script_from_command(cmd_str)
+                self._remember_table(tdx, final_amp, final_phase1,
+                                     final_phase2)
 
                 gcmd.respond_info(
                     "td%d result: amp=%.4f, phase1=%.3f, phase2=%.3f"
@@ -1570,9 +1572,31 @@ class StepperResonanceTester:
             "The SAVE_CONFIG command will update the printer config\n"
             "file and restart the printer.")
 
+    def _phase_slot(self, direction):
+        """0 for phase1, 1 for phase2: the table slot a move direction uses."""
+        return int(not (direction ^ self.dir_inverted))
+
+    def _remember_table(self, tdx, amp, phase1, phase2):
+        """Keep td_config equal to what the board was last given, so a refine
+        straight after a search (no restart) starts from the search's table."""
+        td_idx = tdx // 2
+        self.td_config[self.stepper]['td_amp'][td_idx] = amp
+        self.td_config[self.stepper]['td_phase'][td_idx] = [phase1, phase2]
+
+    def _measure_direction(self, gcmd, tdx, direction, amp, phase):
+        """One measured move in `direction` with compensation (amp, phase)."""
+        self.update_move(self.stepper, direction)
+        if self.vel is None:
+            vel = self.res_freq/50/tdx*self.rotation_dis/self.vel_ratio
+        else:
+            vel = self.vel
+        return self._apply_comp_and_measure(gcmd, vel, tdx, direction,
+                                            amp, phase)
+
     def refine_calibrate_one_direction(self, gcmd, tdx, direction,
                                        init_amp, init_phase,
-                                       half_spread=None, n_amp=5):
+                                       half_spread=None, n_amp=5,
+                                       center=None, spread=None):
         """基于已有校准结果的快速精化搜索
 
         init_phase: 正反向相位的平均值（= φ_cog - ∠G，方向无关）
@@ -1629,7 +1653,10 @@ class StepperResonanceTester:
         #   phase1(正向) = midpoint - half_spread
         #   phase2(反向) = midpoint + half_spread
         phase_idx = int(not (direction ^ self.dir_inverted)) + 1
-        if half_spread is not None:
+        if center is not None:
+            # Strata: search round this direction's own saved phase
+            search_center = center % (2.0 * np.pi)
+        elif half_spread is not None:
             if phase_idx == 1:
                 search_center = (init_phase - half_spread) % (2.0 * np.pi)
             else:
@@ -1648,7 +1675,11 @@ class StepperResonanceTester:
         # ==== Round 1: 精细相位扫描 ====
         n_fine_phase = 5
         # 使用 half_spread 作为扫描半径，使得负载角扫描范围 = [0, 2*half_spread]
-        delta_ph = half_spread if half_spread is not None else np.radians(15.0)
+        if spread is not None:
+            delta_ph = spread
+        else:
+            delta_ph = (half_spread if half_spread is not None
+                        else np.radians(15.0))
         fine_phases = np.linspace(search_center - delta_ph,
                                   search_center + delta_ph, n_fine_phase)
 
@@ -1748,29 +1779,35 @@ class StepperResonanceTester:
         return best_amp, best_phase, history
 
     cmd_STEPPER_RESONANCE_REFINE_CALIBRATE_help = (
-        "Quick refinement calibration using existing parameters "
-        "as initial values (~14 moves per direction)")
+        "Refine the saved resonance tables round their own values; keeps a"
+        " table unless the new one measures better in both directions")
+    # Strata: half-width of the Round 1 phase sweep round a saved phase.
+    REFINE_PHASE_SPAN = np.radians(15.0)
+
     def cmd_STEPPER_RESONANCE_REFINE_CALIBRATE(self, gcmd):
-        """基于已有参数的快速精化搜索标定
+        """Quick refinement of the saved tables.
 
-        用法:
-          STEPPER_RESONANCE_REFINE_CALIBRATE STEPPER=stepper_x TDX=2
-          STEPPER_RESONANCE_REFINE_CALIBRATE STEPPER=stepper_x TDX=1,2,4
-          STEPPER_RESONANCE_REFINE_CALIBRATE STEPPER=stepper_x TDX=2 DIR=1
-          STEPPER_RESONANCE_REFINE_CALIBRATE STEPPER=stepper_x LOAD_ANGLE_MAX=30
+        Usage:
+          STEPPER_RESONANCE_REFINE_CALIBRATE STEPPER=stepper_x [TDX=1,2,4]
+                                             [DIR=0|1] [N_AMP=5]
+                                             [LOAD_ANGLE_MAX=30]
 
-        参数:
-          STEPPER: stepper_x 或 stepper_y
-          TDX: 谐波阶数，1,2,4 的组合（默认 1,2,4）
-          DIR: 0=反向, 1=正向, 不指定则双向
-          N_AMP: 幅值扫描点数（默认5）
-          LOAD_ANGLE_MAX: 负载角扫描最大值（度，默认30）
-
-        模式:
-          1) 若配置了 tdX_phase_initial / tdX_amp_initial:
-             以 phase_initial 为中心相位，沿负载角 δ∈[0, LOAD_ANGLE_MAX]
-             方向搜索（forward: +δ, backward: -δ）
-          2) 否则回退到已有 td_phase1/td_phase2 计算中点和半扩展
+        Strata (18/12/2026). FlashForge's version started from the
+        tdN_amp_initial / tdN_phase_initial guesses in printer.vibration.cfg
+        whenever they were set (they always are), searched a narrow window
+        round them, never compared the result with the table already loaded,
+        and saved the larger of the two directions' amplitudes for both. On
+        Jason's printer that turned a good search into td2 tables worse than
+        no correction (stepper_y -29% / -53%). Now:
+          1) start from the table the board holds (the search's, saved or
+             not), each direction round its own phase, +-15 deg;
+             the initial-config guesses are only used when there is no table;
+          2) measure the loaded table in both directions, then each candidate
+             amplitude with the new phases in both directions (the board has
+             one amplitude per td for both directions);
+          3) a candidate replaces the loaded table only if it is better in
+             BOTH directions; otherwise the loaded table is put back and
+             nothing goes to SAVE_CONFIG for that td.
         """
         self.prepare_test(gcmd)
 
@@ -1788,12 +1825,10 @@ class StepperResonanceTester:
                                         minval=5.0, maxval=60.0)
 
         moves_per_dir = 5 + n_amp + 3 + 1
-        total_moves = moves_per_dir * len(directions)
         gcmd.respond_info(
-            "Refine calibration: N_AMP=%d, LOAD_ANGLE_MAX=%.1fdeg "
-            "(~%d moves per harmonic per direction, "
-            "~%d total per harmonic)"
-            % (n_amp, load_angle_max, moves_per_dir, total_moves))
+            "Refine calibration: N_AMP=%d (~%d moves per harmonic per"
+            " direction, plus up to 6 check moves per harmonic)"
+            % (n_amp, moves_per_dir))
 
         configfile = self.printer.lookup_object('configfile')
         results = []
@@ -1804,112 +1839,122 @@ class StepperResonanceTester:
                 "===== Refine calibrating td%d for %s ====="
                 % (tdx, self.stepper))
 
-            # 优先使用 tdX_phase_initial / tdX_amp_initial 配置参数
-            init_phase_cfg = self.td_phase_initial[td_idx]
-            init_amp_cfg = self.td_amp_initial[td_idx]
+            loaded_amp = self.td_config[self.stepper]['td_amp'][td_idx]
+            loaded_ph = list(self.td_config[self.stepper]['td_phase'][td_idx])
+            loaded_by_dir = {d: loaded_ph[self._phase_slot(d)]
+                             for d in (1, 0)}
 
-            if init_amp_cfg > 0.001:
-                # 模式1: 使用配置的初始中心相位，沿负载角方向扫描
-                init_phase_mid = init_phase_cfg
-                init_amp = init_amp_cfg
-                # n次谐波的相位偏移 = n * δ，扫描范围 = n * load_angle_max
-                # half_spread = n * load_angle_max / 2
+            centers = {}
+            if loaded_amp >= 0.001:
+                init_amp = loaded_amp
+                init_phase_mid = 0.0
+                half_spread = None
+                for d in directions:
+                    centers[d] = loaded_by_dir[d]
+                spread = self.REFINE_PHASE_SPAN
+                gcmd.respond_info(
+                    "  Start: loaded table (amp=%.4f, phase1=%.1fdeg,"
+                    " phase2=%.1fdeg), +-%.0fdeg"
+                    % (loaded_amp, np.degrees(loaded_ph[0]),
+                       np.degrees(loaded_ph[1]), np.degrees(spread)))
+            elif self.td_amp_initial[td_idx] > 0.001:
+                # No table yet: FlashForge's load-angle search round the
+                # printer.vibration.cfg guess.
+                init_phase_mid = self.td_phase_initial[td_idx]
+                init_amp = self.td_amp_initial[td_idx]
                 half_spread = np.radians(load_angle_max / 2.0) * tdx
-
+                spread = None
                 gcmd.respond_info(
-                    "  Mode: initial config (phase_initial=%.1fdeg, "
-                    "amp_initial=%.4f, load_angle_max=%.1fdeg)"
-                    % (np.degrees(init_phase_mid), init_amp,
-                       load_angle_max))
+                    "  Start: no table, initial config (phase_initial=%.1fdeg,"
+                    " amp_initial=%.4f, load_angle_max=%.1fdeg)"
+                    % (np.degrees(init_phase_mid), init_amp, load_angle_max))
             else:
-                # 模式2: 回退到已有 phase1/phase2 计算中点
-                init_amp = self.td_config[self.stepper]['td_amp'][td_idx]
-                init_phases = self.td_config[self.stepper][
-                    'td_phase'][td_idx]
-
-                if init_amp < 0.001:
-                    gcmd.respond_info(
-                        "  WARNING: td%d_amp=%.4f too small, "
-                        "run SEARCH_CALIBRATE first" % (tdx, init_amp))
-                    continue
-
-                # 用最短弧计算正反相位平均和差
-                ph1, ph2 = init_phases[0], init_phases[1]
-                diff = ((ph1 - ph2 + np.pi) % (2.0 * np.pi)) - np.pi
-                init_phase_mid = (ph2 + diff / 2.0) % (2.0 * np.pi)
-                half_spread = abs(diff) / 2.0
-
                 gcmd.respond_info(
-                    "  Mode: midpoint from phase1/phase2 "
-                    "(mid=%.1fdeg, half_spread=%.1fdeg, "
-                    "phase1=%.1fdeg, phase2=%.1fdeg)"
-                    % (np.degrees(init_phase_mid),
-                       np.degrees(half_spread),
-                       np.degrees(ph1), np.degrees(ph2)))
+                    "  WARNING: td%d has no table and no initial values,"
+                    " run SEARCH_CALIBRATE first" % tdx)
+                continue
 
             amp_by_dir = {}
             phase_by_dir = {}
             for direction in directions:
                 dir_name = "Forward" if direction == 1 else "Backward"
-
                 gcmd.respond_info(
                     "--- Direction: %s (dir=%d) ---"
                     % (dir_name, direction))
-
                 opt_amp, opt_phase, meas_history = \
                     self.refine_calibrate_one_direction(
                         gcmd, tdx, direction,
                         init_amp, init_phase_mid,
-                        half_spread=half_spread, n_amp=n_amp)
+                        half_spread=half_spread, n_amp=n_amp,
+                        center=centers.get(direction), spread=spread)
                 amp_by_dir[direction] = opt_amp
                 phase_by_dir[direction] = opt_phase
-
                 for h in meas_history:
                     results.append([tdx, direction] + h)
 
-            # 保存结果到配置
-            if len(directions) == 2:
-                final_amp = max(amp_by_dir.get(1, 0.0),
-                                amp_by_dir.get(0, 0.0))
-                phase1_idx = int(not (1 ^ self.dir_inverted)) + 1
-                final_phase1 = phase_by_dir.get(1, 0.0)
-                final_phase2 = phase_by_dir.get(0, 0.0)
-                if phase1_idx == 2:
-                    final_phase1, final_phase2 = final_phase2, final_phase1
+            # ---- Check against the loaded table, both directions ----
+            new_by_dir = {d: phase_by_dir.get(d, loaded_by_dir[d])
+                          for d in (1, 0)}
+            before = {}
+            for d in (1, 0):
+                before[d] = self._measure_direction(
+                    gcmd, tdx, d, loaded_amp, loaded_by_dir[d])
+                results.append([tdx, d, 5, loaded_amp, loaded_by_dir[d],
+                                before[d]])
+            gcmd.respond_info(
+                "  Loaded table: fwd=%.1f  back=%.1f" % (before[1], before[0]))
 
-                configfile.set('mclib %s' % self.stepper,
-                               'td%d_amp' % tdx,
-                               "%.4f" % final_amp)
-                configfile.set('mclib %s' % self.stepper,
-                               'td%d_phase1' % tdx,
-                               "%.3f" % final_phase1)
-                configfile.set('mclib %s' % self.stepper,
-                               'td%d_phase2' % tdx,
-                               "%.3f" % final_phase2)
+            cand_amps = []
+            for d in directions:
+                a = round(amp_by_dir[d], 4)
+                if a not in cand_amps:
+                    cand_amps.append(a)
+            best = None
+            for a in cand_amps:
+                after = {}
+                for d in (1, 0):
+                    after[d] = self._measure_direction(
+                        gcmd, tdx, d, a, new_by_dir[d])
+                    results.append([tdx, d, 6, a, new_by_dir[d], after[d]])
+                better = all(after[d] < before[d] for d in (1, 0))
+                gcmd.respond_info(
+                    "  Candidate amp=%.4f: fwd=%.1f  back=%.1f  %s"
+                    % (a, after[1], after[0],
+                       "better both ways" if better else "not better both ways"))
+                if better and (best is None
+                               or after[1] + after[0] < best[1]):
+                    best = (a, after[1] + after[0], after)
 
-                cmd_str = ("MCLIB_SET_RESONANCE_DAMP STEPPER=%s TDX=%d "
-                           "AMP=%.3f PHASE1=%.3f PHASE2=%.3f"
-                           % (self.stepper, tdx, final_amp,
-                              final_phase1, final_phase2))
-                self.gcode.run_script_from_command(cmd_str)
-
+            if best is not None:
+                final_amp = best[0]
+                final_ph = [0.0, 0.0]
+                for d in (1, 0):
+                    final_ph[self._phase_slot(d)] = new_by_dir[d] % (2.0 * np.pi)
+                configfile.set('mclib %s' % self.stepper,
+                               'td%d_amp' % tdx, "%.4f" % final_amp)
+                configfile.set('mclib %s' % self.stepper,
+                               'td%d_phase1' % tdx, "%.3f" % final_ph[0])
+                configfile.set('mclib %s' % self.stepper,
+                               'td%d_phase2' % tdx, "%.3f" % final_ph[1])
                 gcmd.respond_info(
                     "td%d result: amp=%.4f, phase1=%.3f, phase2=%.3f"
-                    % (tdx, final_amp, final_phase1, final_phase2))
+                    " (fwd %.1f -> %.1f, back %.1f -> %.1f)"
+                    % (tdx, final_amp, final_ph[0], final_ph[1],
+                       before[1], best[2][1], before[0], best[2][0]))
             else:
-                direction = directions[0]
-                phase_idx = int(not (direction ^ self.dir_inverted)) + 1
-                configfile.set('mclib %s' % self.stepper,
-                               'td%d_amp' % tdx,
-                               "%.4f" % amp_by_dir[direction])
-                configfile.set('mclib %s' % self.stepper,
-                               'td%d_phase%d' % (tdx, phase_idx),
-                               "%.3f" % phase_by_dir[direction])
-
+                final_amp = loaded_amp
+                final_ph = loaded_ph
                 gcmd.respond_info(
-                    "td%d result: amp=%.4f, phase%d=%.3f"
-                    % (tdx, amp_by_dir[direction],
-                       phase_idx, phase_by_dir[direction]))
+                    "td%d result: KEPT the loaded table (amp=%.4f,"
+                    " phase1=%.3f, phase2=%.3f): refine found nothing better"
+                    " in both directions" % (tdx, final_amp, final_ph[0],
+                                             final_ph[1]))
+
+            self.gcode.run_script_from_command(
+                "MCLIB_SET_RESONANCE_DAMP STEPPER=%s TDX=%d "
+                "AMP=%.4f PHASE1=%.3f PHASE2=%.3f"
+                % (self.stepper, tdx, final_amp, final_ph[0], final_ph[1]))
+            self._remember_table(tdx, final_amp, final_ph[0], final_ph[1])
 
         self.end_test(gcmd)
 
