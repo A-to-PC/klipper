@@ -80,6 +80,7 @@ class PrinterTemperatureMCU:
             ('stm32l4', self.config_stm32g0),
             ('stm32h723', self.config_stm32h723),
             ('stm32h7', self.config_stm32h7),
+            ('gd32h7', self.config_gd32h7),
             ('', self.config_unknown)]
         for name, func in cfg_funcs:
             if self.mcu_type.startswith(name):
@@ -164,6 +165,26 @@ class PrinterTemperatureMCU:
         cal_adc_110 = self.read16(0x1FF1E840) / 65535.
         self.slope = (110. - 30.) / (cal_adc_110 - cal_adc_30)
         self.base_temperature = self.calc_base(30., cal_adc_30)
+    def config_gd32h7(self):
+        # GigaDevice GD32H7 (the FlashForge Creator 5 / 5 Pro mainboard, gd32h757zg).
+        # GD32H757xx datasheet Rev2.1, 4.16: the temperature sensor gives 0.66 V at 25 C,
+        # Avg_Slope 1.84 mV/C; Table 4-46: TS_CAL1 = raw ADC value at 25 C with VREFP 3.3 V,
+        # at 0x1FF0F7C0. The factory offset is used with the typical slope (TS_CAL2 at
+        # 0x1FF0F7C2 is a statistical -40 C figure, not this chip's own). The 12-bit ADC
+        # (ADC_MAX 4095) is what this board's firmware reports.
+        # Read on a Creator 5 Pro (19/12/2026): the half-words hold 12-bit values with the
+        # top nibble set (TS_CAL1 0xF32A = 810, TS_CAL2 0xF3BA = 954, HPTS_CAL 0xF4E7 =
+        # 1255), so mask them. TS_CAL2 > TS_CAL1: this sensor's voltage FALLS as it warms,
+        # so the datasheet's 1.84 mV/C is a magnitude and the slope is negative.
+        # ADC_TEMPERATURE on this firmware is this sensor, not the high-precision one: a
+        # live reading of 743 gives ~54 C here and ~-100 C on the HPTS figures.
+        cal_adc_25 = (self.read16(0x1FF0F7C0) & 0xfff) / 4095.
+        logging.info("gd32h7 temperature: TS_CAL1=%d TS_CAL2=%d HPTS_CAL=%d",
+                     int(cal_adc_25 * 4095. + .5),
+                     self.read16(0x1FF0F7C2) & 0xfff,
+                     self.read16(0x1FF0F7C4) & 0xfff)
+        self.slope = -3.3 / .00184
+        self.base_temperature = self.calc_base(25., cal_adc_25)
     def read16(self, addr):
         params = self.debug_read_cmd.send([1, addr])
         return params['val']
