@@ -55,6 +55,7 @@ class PrinterStats:
         reactor = self.printer.get_reactor()
         self.stats_timer = reactor.register_timer(self.generate_stats)
         self.stats_cb = []
+        self.next_log_time = 0.
         self.printer.register_event_handler("klippy:ready", self.handle_ready)
     def handle_ready(self):
         self.stats_cb = [o.stats for n, o in self.printer.lookup_objects()
@@ -62,12 +63,20 @@ class PrinterStats:
         if self.printer.get_start_args().get('debugoutput') is None:
             reactor = self.printer.get_reactor()
             reactor.update_timer(self.stats_timer, reactor.NOW)
+    # The stats callbacks run every STATS_INTERVAL as upstream: Heater.stats()
+    # renews each heater's main-thread deadline (MAX_MAINTHREAD_TIME, 5 s),
+    # and a heater past it is forced off. FlashForge ran the whole timer every
+    # 6 s to log less, which switched every heater off for ~1 s in every 6.
+    # Only the log line stays at FlashForge's 6 s.
+    STATS_INTERVAL = 1.
+    LOG_INTERVAL = 6.
     def generate_stats(self, eventtime):
         stats = [cb(eventtime) for cb in self.stats_cb]
-        if max([s[0] for s in stats]):
+        if eventtime >= self.next_log_time and max([s[0] for s in stats]):
+            self.next_log_time = eventtime + self.LOG_INTERVAL - .5
             logging.info("Stats %.1f: %s", eventtime,
                          ' '.join([s[1] for s in stats]))
-        return eventtime + 6.
+        return eventtime + self.STATS_INTERVAL
 
 def load_config(config):
     config.get_printer().add_object('system_stats', PrinterSysStats(config))
