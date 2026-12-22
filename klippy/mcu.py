@@ -491,6 +491,22 @@ class MCU_pwm:
             value = 1. - value
         v = int(max(0., min(1., value)) * self._pwm_max + 0.5)
         clock = self._mcu.print_time_to_clock(print_time)
+        # A PWM update whose clock has already passed on the MCU is rejected
+        # as "Timer too close" and shuts the MCU down. A stale read_time
+        # reaching here (e.g. power-loss resume: the first SD move-flush
+        # blocks the reactor a few hundred ms just as the hotend makes its
+        # reach-target duty change, so the command cannot transmit until the
+        # flush ends and lands past its clock) produces exactly that. A late
+        # heater/fan duty is harmless, so when the schedule has already passed
+        # apply it well ahead of the MCU clock instead of crashing the board.
+        if clock < self._mcu.print_time_to_clock(
+                self._mcu.estimated_print_time(
+                    self._mcu.get_printer().get_reactor().monotonic())):
+            clock = self._mcu.print_time_to_clock(
+                self._mcu.estimated_print_time(
+                    self._mcu.get_printer().get_reactor().monotonic()) + 0.500)
+            if clock <= self._last_clock:
+                clock = self._last_clock + 1
         self._set_cmd.send([self._oid, clock, v],
                            minclock=self._last_clock, reqclock=clock)
         self._last_clock = clock
